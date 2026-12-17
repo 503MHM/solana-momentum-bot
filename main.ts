@@ -1,18 +1,17 @@
-// Free Solana Hourly Bars Sprint — a cautious momentum bot.
+// Free Solana Hourly Bars Sprint — a mean-reversion bot.
 //
-// Idea: over a 72-hour forward window, hourly Solana assets trend in
-// bursts and then give it back. So this bot only holds the two
-// strongest 12-hour climbers, only while their momentum is actually
-// positive (otherwise it sits in cash and cannot lose to fees), and
-// it cuts any position that falls 8% from its highest close since
-// entry. Rebalancing every 12 bars keeps turnover — and fees — low.
+// Idea: dev-window grading showed momentum chasing loses here —
+// hourly Solana assets overshoot and snap back. So this bot buys
+// the three weakest 24-hour performers (only while they are down,
+// otherwise it sits in cash), rotates daily, and cuts any position
+// that falls 12% from its highest close since entry.
 
 import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from "./vendor/makefun-bars.ts";
 
-const LOOKBACK = 12; // bars of momentum history
-const REBALANCE_EVERY = 12; // bars between rotations
-const HOLD_AT_MOST = 2; // concentrated, but not all-in on one coin
-const TRAILING_STOP_BPS = 800n; // exit after an 8% fall from the peak
+const LOOKBACK = 24; // bars of momentum history (dev grading: 12 churned and bled fees)
+const REBALANCE_EVERY = 24; // bars between rotations
+const HOLD_AT_MOST = 3; // concentrated, but not all-in on one coin
+const TRAILING_STOP_BPS = 1200n; // exit after a 12% fall from the peak
 const SLIPPAGE_BPS = 10_000; // fills matter more than a perfect price
 
 /** Latest close per symbol per batch, null before its first bar. */
@@ -25,19 +24,19 @@ let queuedBuys: string[] | null = null;
 const slots = (s: BarsState) =>
   Math.min(HOLD_AT_MOST, s.hello.caps.max_open_positions, s.hello.caps.max_orders_per_bar);
 
-/** Symbols ranked by 12-bar return, best first, positive momentum only. */
-function climbers(state: BarsState, seq: number): string[] {
+/** Symbols ranked by 24-bar return, weakest first, down moves only. */
+function laggards(state: BarsState, seq: number): string[] {
   const ranked: { symbol: string; now: bigint; then: bigint }[] = [];
   for (const { symbol } of state.hello.symbols) {
     const series = closes.get(symbol) ?? [];
     const now = series[seq];
     const then = series[seq - LOOKBACK];
-    if (now != null && then != null && now > then) ranked.push({ symbol, now, then });
+    if (now != null && then != null && now < then) ranked.push({ symbol, now, then });
   }
   ranked.sort((a, b) => {
     const left = a.now * b.then;
     const right = b.now * a.then;
-    return left > right ? -1 : left < right ? 1 : 0;
+    return left < right ? -1 : left < right ? 1 : 0;
   });
   return ranked.slice(0, slots(state)).map((r) => r.symbol);
 }
@@ -89,7 +88,7 @@ await runBars({
 
     if (batch.seq < nextRotation) return [];
     nextRotation = batch.seq + REBALANCE_EVERY;
-    const want = climbers(state, batch.seq);
+    const want = laggards(state, batch.seq);
     const sells: OrderInput[] = [...state.positions]
       .filter(([symbol]) => !want.includes(symbol))
       .map(([symbol, p]) => ({ side: "sell", symbol, qty: p.qty, max_slippage_bps: SLIPPAGE_BPS }));
